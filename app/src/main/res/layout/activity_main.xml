@@ -57,17 +57,6 @@
             android:text="Refueling"
             android:textStyle="bold"
             android:paddingTop="18dp" />
-        <EditText
-            android:id="@+id/fuel_liters_input"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:inputType="numberDecimal"
-            android:hint="Fill liters (e.g. 28.50)" />
-        <Button
-            android:id="@+id/fuel_fill"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="RECORD FULL TANK FILL" />
         <Button
             android:id="@+id/fuel_full_tank"
             android:layout_width="match_parent"
@@ -80,10 +69,15 @@
             android:textStyle="bold"
             android:paddingTop="18dp" />
         <Button
+            android:id="@+id/fuel_invalid"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="INVALIDATE CURRENT INTERVAL" />
+        <Button
             android:id="@+id/fuel_baseline"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="FULL TANK BASELINE" />
+            android:text="RESET / START CALIBRATION" />
         </LinearLayout>
     </ScrollView>
 

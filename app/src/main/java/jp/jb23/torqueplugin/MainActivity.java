@@ -16,7 +16,7 @@ public class MainActivity extends Activity {
     private TextView status;
     private TextView fuelStatus;
     private Button fuelBaseline;
-    private Button fuelFill;
+    private Button fuelInvalid;
     private Button fuelFullTank;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refresh = new Runnable() {
@@ -32,6 +32,8 @@ public class MainActivity extends Activity {
             double fuelRemaining = Double.longBitsToDouble(fuel.getLong("fuel_remaining_liters_bits", Double.doubleToRawLongBits(Double.NaN)));
             double fuelPercent = Double.longBitsToDouble(fuel.getLong("fuel_remaining_percent_bits", Double.doubleToRawLongBits(Double.NaN)));
 
+            boolean intervalInvalid = fuel.getBoolean("calibration_interval_invalid", false);
+            String lastAction = fuel.getString("fuel_last_action", "");
             String fuelCountText = fullTankCount + "/5";
             String fuelLitersText = Double.isNaN(lastLiters)
                     ? "null"
@@ -40,8 +42,8 @@ public class MainActivity extends Activity {
                     ? String.format(java.util.Locale.US, "%.6f L/min", coefficient)
                     : "null";
             fuelBaseline.setEnabled(true);
-            fuelFill.setEnabled(baselineSet && fullTankCount < 5);
-            fuelFullTank.setEnabled(baselineSet && fullTankCount >= 5);
+            fuelInvalid.setEnabled(baselineSet && fullTankCount < 5 && !intervalInvalid);
+            fuelFullTank.setEnabled(true);
             String calibrationState = !baselineSet
                     ? "NOT STARTED"
                     : (fullTankCount >= 5 ? "COMPLETE" : "CALIBRATING");
@@ -56,7 +58,9 @@ public class MainActivity extends Activity {
                     + "  |  Tank " + String.format(java.util.Locale.US, "%.1f L", tankCapacity)
                     + "  |  Used " + usedText
                     + "  |  Remain " + remainingText
-                    + "  |  " + percentText);
+                    + "  |  " + percentText
+                    + (intervalInvalid ? "\nCURRENT INTERVAL INVALID" : "")
+                    + (lastAction.isEmpty() ? "" : "\n" + lastAction));
 
             String log = getSharedPreferences("debug", MODE_PRIVATE).getString("log", "");
 
@@ -88,8 +92,8 @@ public class MainActivity extends Activity {
         status = findViewById(R.id.status);
         fuelStatus = findViewById(R.id.fuel_status);
         fuelBaseline = findViewById(R.id.fuel_baseline);
-        android.widget.EditText fuelLitersInput = findViewById(R.id.fuel_liters_input);
-        fuelFill = findViewById(R.id.fuel_fill);
+        fuelInvalid = findViewById(R.id.fuel_invalid);
+        fuelInvalid.setEnabled(false);
         fuelFullTank = findViewById(R.id.fuel_full_tank);
         Button fuelTank39 = findViewById(R.id.fuel_tank_39);
         Button fuelTank40 = findViewById(R.id.fuel_tank_40);
@@ -99,24 +103,20 @@ public class MainActivity extends Activity {
         Button stop = findViewById(R.id.stop);
         Button clear = findViewById(R.id.clear);
 
-        fuelFill.setOnClickListener(v -> {
-            String text = fuelLitersInput.getText().toString().trim();
-            if (text.isEmpty()) return;
-            try {
-                double liters = Double.parseDouble(text);
-                if (liters <= 0.0) return;
-                Intent i = new Intent(this, BridgeService.class);
-                i.setAction("jp.jb23.torqueplugin.ACTION_FUEL_FILL");
-                i.putExtra("liters", liters);
-                if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
-            } catch (NumberFormatException ignored) {
-            }
+        fuelInvalid.setOnClickListener(v -> {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("Invalidate calibration interval")
+                    .setMessage("Exclude the current fill interval. Previous valid fills will be retained.")
+                    .setNegativeButton("CANCEL", null)
+                    .setPositiveButton("INVALIDATE", (dialog, which) ->
+                            sendFuelAction("jp.jb23.torqueplugin.ACTION_FUEL_INVALIDATE", Double.NaN))
+                    .show();
         });
 
         fuelBaseline.setOnClickListener(v -> {
             new android.app.AlertDialog.Builder(this)
                     .setTitle("Fuel calibration")
-                    .setMessage("Start / restart calibration? Existing calibration data will be reset.")
+                    .setMessage("Use only after a full tank fill. Reset the five-fill calibration? The active coefficient, if any, will be kept until the new calibration completes.")
                     .setNegativeButton("CANCEL", null)
                     .setPositiveButton("RESET / START", (dialog, which) -> {
                         Intent i = new Intent(this, BridgeService.class);
@@ -132,9 +132,40 @@ public class MainActivity extends Activity {
         fuelTank41.setOnClickListener(v -> sendFuelTankCapacity(41.0));
 
         fuelFullTank.setOnClickListener(v -> {
-            Intent i = new Intent(this, BridgeService.class);
-            i.setAction("jp.jb23.torqueplugin.ACTION_FUEL_FULL_TANK");
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+            android.content.SharedPreferences fuel = getSharedPreferences("jm23_fuel", MODE_PRIVATE);
+            boolean baselineSet = fuel.getBoolean("full_tank_baseline_set", false);
+            int count = fuel.getInt("full_tank_count", 0);
+            boolean invalid = fuel.getBoolean("calibration_interval_invalid", false);
+            if (!baselineSet || count >= 5 || invalid) {
+                sendFuelAction("jp.jb23.torqueplugin.ACTION_FUEL_FULL_TANK", Double.NaN);
+                return;
+            }
+
+            android.widget.EditText input = new android.widget.EditText(this);
+            input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER
+                    | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
+            input.setHint("Fill liters (e.g. 28.50)");
+            android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                    .setTitle("Full tank calibration")
+                    .setView(input)
+                    .setNegativeButton("CANCEL", null)
+                    .setPositiveButton("RECORD", null)
+                    .create();
+            dialog.setOnShowListener(d -> dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+                    .setOnClickListener(button -> {
+                        try {
+                            double liters = Double.parseDouble(input.getText().toString().trim());
+                            if (Double.isNaN(liters) || Double.isInfinite(liters) || liters <= 0.0) {
+                                input.setError("Enter a positive fill volume");
+                                return;
+                            }
+                            sendFuelAction("jp.jb23.torqueplugin.ACTION_FUEL_FULL_TANK", liters);
+                            dialog.dismiss();
+                        } catch (NumberFormatException e) {
+                            input.setError("Enter a valid fill volume");
+                        }
+                    }));
+            dialog.show();
         });
 
         start.setOnClickListener(v -> {
@@ -163,6 +194,13 @@ public class MainActivity extends Activity {
         ((TextView) findViewById(R.id.page_title)).setText(
                 "fuel".equals(page) ? "Fuel Management" :
                 "diagnostics".equals(page) ? "Diagnostics" : "Settings");
+    }
+
+    private void sendFuelAction(String action, double liters) {
+        Intent i = new Intent(this, BridgeService.class);
+        i.setAction(action);
+        i.putExtra("liters", liters);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
     }
 
     private void sendFuelTankCapacity(double capacity) {

@@ -40,6 +40,24 @@ public class BridgeService extends Service {
     private double fuelPreviousStopOpenMinutes = 0.0;
     private boolean fuelEngineSeen = false;
     private long lastFuelUpdateMs = 0L;
+    private boolean fuelIntervalInvalid;
+    private String fuelLastAction = "";
+    private long lastAccOffMs = -10000L;
+    private boolean fuelAccReceiverRegistered;
+    private boolean fuelAccOff;
+    private final BroadcastReceiver fuelAccReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            String action = intent == null ? null : intent.getAction();
+            if ("com.fyt.boot.ACCOFF".equals(action) || "com.glsx.boot.ACCOFF".equals(action)) {
+                captureAccOffBoundary();
+            } else if ("com.fyt.boot.ACCON".equals(action) || "com.glsx.boot.ACCON".equals(action)) {
+                synchronized (BridgeService.this) {
+                    fuelAccOff = false;
+                    lastFuelUpdateMs = 0L;
+                }
+            }
+        }
+    };
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder service) {
@@ -101,6 +119,27 @@ public class BridgeService extends Service {
         fuelCalibrationLastLiters = Double.longBitsToDouble(fuelPrefs.getLong("calibration_last_liters_bits", Double.doubleToRawLongBits(Double.NaN)));
         fuelLastEngineOpenMinutes = Double.longBitsToDouble(fuelPrefs.getLong("last_engine_open_minutes_bits", Double.doubleToRawLongBits(0.0)));
         fuelPreviousStopOpenMinutes = Double.longBitsToDouble(fuelPrefs.getLong("previous_stop_open_minutes_bits", Double.doubleToRawLongBits(0.0)));
+        fuelIntervalInvalid = fuelPrefs.getBoolean("calibration_interval_invalid", false);
+        fuelLastAction = fuelPrefs.getString("fuel_last_action", "");
+        // Fallback when a process is recreated without a stop notification.
+        // Known in-motion restarts can be excluded manually.
+        fuelPreviousStopOpenMinutes = fuelOpenMinutes;
+        saveFuelState(true);
+        IntentFilter accFilter = new IntentFilter();
+        accFilter.addAction("com.fyt.boot.ACCOFF");
+        accFilter.addAction("com.glsx.boot.ACCOFF");
+        accFilter.addAction("com.fyt.boot.ACCON");
+        accFilter.addAction("com.glsx.boot.ACCON");
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(fuelAccReceiver, accFilter, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(fuelAccReceiver, accFilter);
+            }
+            fuelAccReceiverRegistered = true;
+        } catch (RuntimeException e) {
+            debug("Fuel ACC receiver unavailable: " + e.getClass().getSimpleName());
+        }
         ecuRxCount = rxPrefs.getLong("rx_count", 0L);
         lastEcuRxTime = rxPrefs.getLong("last_rx_time", 0L);
         createChannel();
@@ -110,71 +149,155 @@ public class BridgeService extends Service {
         worker.scheduleWithFixedDelay(this::pollOnce, 500, 500, TimeUnit.MILLISECONDS);
     }
 
-    private synchronized void startFuelFullTankBaseline() {
-        fuelFullTankOpenMinutes = fuelOpenMinutes;
-        fuelFullTankCount = 0;
-        fuelFullTankBaselineSet = true;
-        fuelCalibrationTotalOpenMinutes = 0.0;
-        fuelCalibrationTotalLiters = 0.0;
-        fuelCalibrationLastLiters = Double.NaN;
-
-        fuelPrefs.edit()
+    // Fuel mutations and persistence use the same service monitor.
+    private synchronized void saveFuelState(boolean immediate) {
+        double used = fuelLitersPerOpenMinute > 0.0
+                ? Math.max(0.0, (fuelOpenMinutes - fuelOperationalFullTankOpenMinutes) * fuelLitersPerOpenMinute)
+                : Double.NaN;
+        double remaining = Double.isNaN(used) ? Double.NaN
+                : Math.max(0.0, Math.min(fuelTankCapacityLiters, fuelTankCapacityLiters - used));
+        SharedPreferences.Editor editor = fuelPrefs.edit()
                 .putLong("open_minutes_bits", Double.doubleToRawLongBits(fuelOpenMinutes))
+                .putLong("last_engine_open_minutes_bits", Double.doubleToRawLongBits(fuelLastEngineOpenMinutes))
+                .putLong("previous_stop_open_minutes_bits", Double.doubleToRawLongBits(fuelPreviousStopOpenMinutes))
                 .putLong("full_tank_open_minutes_bits", Double.doubleToRawLongBits(fuelFullTankOpenMinutes))
-            .putLong("operational_full_tank_open_minutes_bits", Double.doubleToRawLongBits(fuelOperationalFullTankOpenMinutes))
+                .putLong("operational_full_tank_open_minutes_bits", Double.doubleToRawLongBits(fuelOperationalFullTankOpenMinutes))
+                .putLong("fuel_used_liters_bits", Double.doubleToRawLongBits(used))
+                .putLong("fuel_remaining_liters_bits", Double.doubleToRawLongBits(remaining))
+                .putLong("fuel_remaining_percent_bits", Double.doubleToRawLongBits(remaining / fuelTankCapacityLiters * 100.0))
+                .putLong("liters_per_open_minute_bits", Double.doubleToRawLongBits(fuelLitersPerOpenMinute))
+                .putLong("tank_capacity_liters_bits", Double.doubleToRawLongBits(fuelTankCapacityLiters))
                 .putInt("full_tank_count", fuelFullTankCount)
                 .putBoolean("full_tank_baseline_set", fuelFullTankBaselineSet)
                 .putLong("calibration_total_open_minutes_bits", Double.doubleToRawLongBits(fuelCalibrationTotalOpenMinutes))
                 .putLong("calibration_total_liters_bits", Double.doubleToRawLongBits(fuelCalibrationTotalLiters))
                 .putLong("calibration_last_liters_bits", Double.doubleToRawLongBits(fuelCalibrationLastLiters))
-                .apply();
-    }
-
-    private synchronized boolean recordFuelCalibrationFill(double liters) {
-        if (!fuelFullTankBaselineSet || fuelFullTankCount >= 5) return false;
-        if (Double.isNaN(liters) || Double.isInfinite(liters) || liters <= 0.0) return false;
-
-        double fillBoundaryOpenMinutes = fuelPreviousStopOpenMinutes;
-        double openMinutes = fillBoundaryOpenMinutes - fuelFullTankOpenMinutes;
-        if (openMinutes <= 0.0) return false;
-
-        fuelCalibrationTotalOpenMinutes += openMinutes;
-        fuelCalibrationTotalLiters += liters;
-        fuelCalibrationLastLiters = liters;
-        fuelFullTankCount++;
-        fuelFullTankOpenMinutes = fillBoundaryOpenMinutes;
-
-        if (fuelFullTankCount >= 5 && fuelCalibrationTotalOpenMinutes > 0.0) {
-            fuelLitersPerOpenMinute = fuelCalibrationTotalLiters / fuelCalibrationTotalOpenMinutes;
-            fuelOperationalFullTankOpenMinutes = fillBoundaryOpenMinutes;
+                .putBoolean("calibration_interval_invalid", fuelIntervalInvalid)
+                .putString("fuel_last_action", fuelLastAction);
+        if (immediate) {
+            if (!editor.commit()) debug("Fuel state commit failed");
+        } else {
+            editor.apply();
         }
-
-        fuelPrefs.edit()
-                .putLong("open_minutes_bits", Double.doubleToRawLongBits(fuelOpenMinutes))
-                .putLong("full_tank_open_minutes_bits", Double.doubleToRawLongBits(fuelFullTankOpenMinutes))
-            .putLong("operational_full_tank_open_minutes_bits", Double.doubleToRawLongBits(fuelOperationalFullTankOpenMinutes))
-                .putInt("full_tank_count", fuelFullTankCount)
-                .putLong("calibration_total_open_minutes_bits", Double.doubleToRawLongBits(fuelCalibrationTotalOpenMinutes))
-                .putLong("calibration_total_liters_bits", Double.doubleToRawLongBits(fuelCalibrationTotalLiters))
-                .putLong("calibration_last_liters_bits", Double.doubleToRawLongBits(fuelCalibrationLastLiters))
-                .putLong("liters_per_open_minute_bits", Double.doubleToRawLongBits(fuelLitersPerOpenMinute))
-                .apply();
-
-        return true;
     }
 
+    private synchronized void captureAccOffBoundary() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastAccOffMs < 1000L) return;
+        lastAccOffMs = now;
+        fuelAccOff = true;
+        captureFuelStopBoundary("ACC OFF");
+    }
 
-    private synchronized boolean recordFuelNormalFullTank() {
-        if (fuelFullTankCount < 5 || fuelLitersPerOpenMinute <= 0.0) return false;
+    private synchronized void captureFuelStopBoundary(String reason) {
+        fuelPreviousStopOpenMinutes = fuelOpenMinutes;
+        fuelLastEngineOpenMinutes = fuelOpenMinutes;
+        fuelEngineSeen = false;
+        lastFuelUpdateMs = 0L;
+        saveFuelState(true);
+        debug("Fuel stop boundary (" + reason + ")=" + fuelPreviousStopOpenMinutes);
+    }
 
-        fuelOperationalFullTankOpenMinutes = fuelOpenMinutes;
+    private synchronized void updateFuelAccumulation(Double rpm, Double injectionTime, long now) {
+        if (rpm == null || injectionTime == null || Double.isNaN(rpm)
+                || Double.isNaN(injectionTime) || Double.isInfinite(injectionTime)
+                || rpm < 0 || rpm >= 10000 || injectionTime < 0) {
+            lastFuelUpdateMs = 0L;
+            return;
+        }
+        // Ignore a late ECU sample immediately after ACC OFF. Positive RPM
+        // after the short guard interval also permits recovery without ACC ON.
+        if (fuelAccOff) {
+            if (now - lastAccOffMs < 1000L || rpm == 0.0) return;
+            fuelAccOff = false;
+            lastFuelUpdateMs = 0L;
+        }
+        if (lastFuelUpdateMs > 0L && now - lastFuelUpdateMs > 10000L) {
+            captureFuelStopBoundary("long sampling gap");
+        }
+        if (rpm == 0.0) {
+            if (fuelEngineSeen) captureFuelStopBoundary("RPM zero");
+            return;
+        }
+        if (lastFuelUpdateMs > 0L) {
+            long delta = now - lastFuelUpdateMs;
+            if (delta > 0L && delta <= 10000L) {
+                fuelOpenMinutes += (injectionTime * rpm / 2000.0) * (delta / 3600000.0);
+            }
+        }
+        fuelLastEngineOpenMinutes = fuelOpenMinutes;
+        fuelEngineSeen = true;
+        lastFuelUpdateMs = now;
+    }
 
-        fuelPrefs.edit()
-                .putLong("open_minutes_bits", Double.doubleToRawLongBits(fuelOpenMinutes))
-                .putLong("operational_full_tank_open_minutes_bits", Double.doubleToRawLongBits(fuelOperationalFullTankOpenMinutes))
-                .apply();
+    private synchronized void startFuelFullTankBaseline() {
+        double boundary = fuelPreviousStopOpenMinutes;
+        fuelFullTankOpenMinutes = boundary;
+        fuelOperationalFullTankOpenMinutes = boundary;
+        fuelFullTankCount = 0;
+        fuelFullTankBaselineSet = true;
+        fuelCalibrationTotalOpenMinutes = 0.0;
+        fuelCalibrationTotalLiters = 0.0;
+        fuelCalibrationLastLiters = Double.NaN;
+        fuelIntervalInvalid = false;
+        // Keep a previously established coefficient until recalibration completes.
+        fuelLastAction = "Calibration started / reset at full tank";
+        saveFuelState(true);
+    }
 
-        return true;
+    private synchronized void invalidateFuelInterval() {
+        if (!fuelFullTankBaselineSet || fuelFullTankCount >= 5) return;
+        fuelIntervalInvalid = true;
+        fuelLastAction = "Current interval excluded at next full tank";
+        saveFuelState(true);
+    }
+
+    private synchronized void recordFuelFullTank(double liters) {
+        if (!fuelFullTankBaselineSet) {
+            startFuelFullTankBaseline();
+            return;
+        }
+        double boundary = fuelPreviousStopOpenMinutes;
+        if (fuelFullTankCount < 5) {
+            double openMinutes = boundary - fuelFullTankOpenMinutes;
+            if (fuelIntervalInvalid) {
+                if (openMinutes < 0.0) {
+                    fuelLastAction = "Full tank rejected: invalid stop boundary";
+                    saveFuelState(true);
+                    return;
+                }
+                fuelIntervalInvalid = false;
+                fuelLastAction = "Invalid interval skipped; calibration count unchanged";
+            } else {
+                if (Double.isNaN(liters) || Double.isInfinite(liters) || liters <= 0.0 || openMinutes <= 0.0) {
+                    fuelLastAction = "Full tank rejected: missing liters or new stop boundary";
+                    saveFuelState(true);
+                    return;
+                }
+                fuelCalibrationTotalOpenMinutes += openMinutes;
+                fuelCalibrationTotalLiters += liters;
+                fuelCalibrationLastLiters = liters;
+                fuelFullTankCount++;
+                if (fuelFullTankCount == 5) {
+                    fuelLitersPerOpenMinute = fuelCalibrationTotalLiters / fuelCalibrationTotalOpenMinutes;
+                    fuelLastAction = "Calibration complete (5/5)";
+                } else {
+                    fuelLastAction = "Calibration fill recorded";
+                }
+            }
+            fuelFullTankOpenMinutes = boundary;
+        } else {
+            fuelLastAction = "Full tank recorded";
+        }
+        fuelOperationalFullTankOpenMinutes = boundary;
+        saveFuelState(true);
+    }
+
+    private synchronized void setFuelTankCapacity(double capacity) {
+        if (capacity >= 39.0 && capacity <= 41.0) {
+            fuelTankCapacityLiters = capacity;
+            saveFuelState(true);
+        }
     }
 
     private synchronized void reconnectTorque(String reason) {
@@ -199,26 +322,17 @@ public class BridgeService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         debug("BridgeService start requested");
-        if (intent != null && "jp.jb23.torqueplugin.ACTION_FUEL_BASELINE".equals(intent.getAction())) {
-            startFuelFullTankBaseline();
-            debug("Fuel full tank baseline set");
-        } else if (intent != null && "jp.jb23.torqueplugin.ACTION_FUEL_FILL".equals(intent.getAction())) {
-            double liters = intent.getDoubleExtra("liters", Double.NaN);
-            boolean recorded = recordFuelCalibrationFill(liters);
-            debug("Fuel calibration fill: liters=" + liters + " recorded=" + recorded);
-        }
-        else if (intent != null && "jp.jb23.torqueplugin.ACTION_FUEL_FULL_TANK".equals(intent.getAction())) {
-            boolean recorded = recordFuelNormalFullTank();
-            debug("Fuel normal full tank: recorded=" + recorded);
-        }
-        else if (intent != null && "jp.jb23.torqueplugin.ACTION_FUEL_TANK_CAPACITY".equals(intent.getAction())) {
-            double capacity = intent.getDoubleExtra("capacity", Double.NaN);
-            if (capacity >= 39.0 && capacity <= 41.0) {
-                fuelTankCapacityLiters = capacity;
-                fuelPrefs.edit()
-                        .putLong("tank_capacity_liters_bits", Double.doubleToRawLongBits(fuelTankCapacityLiters))
-                        .apply();
-                debug("Fuel tank capacity: " + capacity + " L");
+        if (intent != null) {
+            String action = intent.getAction();
+            if ("jp.jb23.torqueplugin.ACTION_FUEL_BASELINE".equals(action)) {
+                startFuelFullTankBaseline();
+            } else if ("jp.jb23.torqueplugin.ACTION_FUEL_FILL".equals(action)
+                    || "jp.jb23.torqueplugin.ACTION_FUEL_FULL_TANK".equals(action)) {
+                recordFuelFullTank(intent.getDoubleExtra("liters", Double.NaN));
+            } else if ("jp.jb23.torqueplugin.ACTION_FUEL_INVALIDATE".equals(action)) {
+                invalidateFuelInterval();
+            } else if ("jp.jb23.torqueplugin.ACTION_FUEL_TANK_CAPACITY".equals(action)) {
+                setFuelTankCapacity(intent.getDoubleExtra("capacity", Double.NaN));
             }
         }
         if (torque == null && !bound) bindTorque();
@@ -259,13 +373,10 @@ public class BridgeService extends Service {
             String[] raw = t.sendCommandGetResponse(null, "2100");
             if (raw == null || raw.length == 0) {
                 consecutiveFailures++;
-                if (consecutiveFailures == 12 && fuelEngineSeen) {
-                    fuelPreviousStopOpenMinutes = fuelLastEngineOpenMinutes;
-                    fuelEngineSeen = false;
-                    fuelPrefs.edit()
-                            .putLong("previous_stop_open_minutes_bits", Double.doubleToRawLongBits(fuelPreviousStopOpenMinutes))
-                            .apply();
-                    debug("Fuel engine stop boundary=" + fuelPreviousStopOpenMinutes);
+                if (consecutiveFailures == 12) {
+                    synchronized (this) {
+                        if (fuelEngineSeen) captureFuelStopBoundary("ECU no response");
+                    }
                 }
                 if (consecutiveFailures >= 12) {
                     reconnectTorque("repeated no response");
@@ -303,21 +414,7 @@ Double throttle = extractThrottle(raw);
         Double injectionTime = extractInjectionTime(raw);
         Double batteryVoltage = extractBatteryVoltage(raw);
         Double speed = extractSpeed(raw);
-        long fuelNowMs = SystemClock.elapsedRealtime();
-        if (rpm != null && injectionTime != null && rpm >= 0 && rpm < 10000 && injectionTime >= 0) {
-            double fuelRate = injectionTime * rpm / 2000.0;
-            if (lastFuelUpdateMs > 0L) {
-                long fuelDeltaMs = fuelNowMs - lastFuelUpdateMs;
-                if (fuelDeltaMs > 0L && fuelDeltaMs <= 10000L) {
-                    fuelOpenMinutes += fuelRate * (fuelDeltaMs / 3600000.0);
-                }
-            }
-        fuelLastEngineOpenMinutes = fuelOpenMinutes;
-        fuelEngineSeen = true;
-            lastFuelUpdateMs = fuelNowMs;
-        } else {
-            lastFuelUpdateMs = 0L;
-        }
+        updateFuelAccumulation(rpm, injectionTime, SystemClock.elapsedRealtime());
         long tripNowMs = SystemClock.elapsedRealtime();
         if (speed != null && speed >= 0 && speed <= 255) {
             if (lastTripUpdateMs > 0L) {
@@ -355,19 +452,26 @@ Double throttle = extractThrottle(raw);
         Double totalTrim = (shortTrim != null && longTrim != null) ? shortTrim + longTrim : null;
         Double injectorRate = (rpm != null && injectionTime != null && rpm >= 0 && rpm < 10000 && injectionTime >= 0)
                 ? (injectionTime * rpm / 2000.0) : null;
-        Double fuelUsedLiters = (fuelLitersPerOpenMinute > 0.0)
-                ? Math.max(0.0, (fuelOpenMinutes - fuelOperationalFullTankOpenMinutes) * fuelLitersPerOpenMinute)
-                : null;
+        Double fuelUsedLiters;
+        Double fuelRemainingLiters;
+        Double fuelRemainingPercent;
+        double fuelOpenSnapshot;
+        double fuelCapacitySnapshot;
+        synchronized (this) {
+            fuelOpenSnapshot = fuelOpenMinutes;
+            fuelCapacitySnapshot = fuelTankCapacityLiters;
+            fuelUsedLiters = fuelLitersPerOpenMinute > 0.0
+                    ? Math.max(0.0, (fuelOpenMinutes - fuelOperationalFullTankOpenMinutes) * fuelLitersPerOpenMinute)
+                    : null;
+            fuelRemainingLiters = fuelUsedLiters != null
+                    ? Math.max(0.0, Math.min(fuelCapacitySnapshot, fuelCapacitySnapshot - fuelUsedLiters))
+                    : null;
+            fuelRemainingPercent = fuelRemainingLiters != null
+                    ? fuelRemainingLiters / fuelCapacitySnapshot * 100.0 : null;
+        }
 
-        Double fuelRemainingLiters = (fuelUsedLiters != null)
-                ? Math.max(0.0, Math.min(fuelTankCapacityLiters, fuelTankCapacityLiters - fuelUsedLiters))
-                : null;
-
-        Double fuelRemainingPercent = (fuelRemainingLiters != null && fuelTankCapacityLiters > 0.0)
-                ? (fuelRemainingLiters / fuelTankCapacityLiters * 100.0)
-                : null;
-
-        Double injector = (rpm != null && injectionTime != null && speed != null && speed > 0) ? (rpm * injectionTime / (20.0 * speed)) : null;
+        Double injector = (rpm != null && injectionTime != null && speed != null && speed > 5)
+                ? (rpm * injectionTime / (20.0 * speed)) : null;
             if (rpm != null && rpm >= 0 && rpm < 10000) {
                 ecuRxCount++;
                 lastEcuRxTime = System.currentTimeMillis();
@@ -380,22 +484,7 @@ Double throttle = extractThrottle(raw);
             tripPrefs.edit()
                     .putLong("trip_km_bits", Double.doubleToRawLongBits(tripDistanceKm))
                     .apply();
-                fuelPrefs.edit()
-                        .putLong("open_minutes_bits", Double.doubleToRawLongBits(fuelOpenMinutes))
-                    .putLong("last_engine_open_minutes_bits", Double.doubleToRawLongBits(fuelLastEngineOpenMinutes))
-                        .putLong("full_tank_open_minutes_bits", Double.doubleToRawLongBits(fuelFullTankOpenMinutes))
-            .putLong("operational_full_tank_open_minutes_bits", Double.doubleToRawLongBits(fuelOperationalFullTankOpenMinutes))
-                    .putLong("fuel_used_liters_bits", Double.doubleToRawLongBits(fuelUsedLiters != null ? fuelUsedLiters : Double.NaN))
-                    .putLong("fuel_remaining_liters_bits", Double.doubleToRawLongBits(fuelRemainingLiters != null ? fuelRemainingLiters : Double.NaN))
-                    .putLong("fuel_remaining_percent_bits", Double.doubleToRawLongBits(fuelRemainingPercent != null ? fuelRemainingPercent : Double.NaN))
-                        .putLong("liters_per_open_minute_bits", Double.doubleToRawLongBits(fuelLitersPerOpenMinute))
-                        .putLong("tank_capacity_liters_bits", Double.doubleToRawLongBits(fuelTankCapacityLiters))
-                    .putInt("full_tank_count", fuelFullTankCount)
-                    .putBoolean("full_tank_baseline_set", fuelFullTankBaselineSet)
-                    .putLong("calibration_total_open_minutes_bits", Double.doubleToRawLongBits(fuelCalibrationTotalOpenMinutes))
-                    .putLong("calibration_total_liters_bits", Double.doubleToRawLongBits(fuelCalibrationTotalLiters))
-                    .putLong("calibration_last_liters_bits", Double.doubleToRawLongBits(fuelCalibrationLastLiters))
-                        .apply();
+                saveFuelState(false);
                     debug("ECU-RX count=" + ecuRxCount
                             + " last=" + lastEcuRxTime);
                     lastRxSaveTime = lastEcuRxTime;
@@ -900,7 +989,7 @@ if (map != null && map >= 20 && map <= 250) {
                 "min",
                 99999f,
                 0f,
-                (float) fuelOpenMinutes,
+                (float) fuelOpenSnapshot,
                 null
         );
 
@@ -909,7 +998,7 @@ if (map != null && map >= 20 && map <= 250) {
                 "JM23 Fuel Used",
                 "JM23 Fuel Used",
                 "L",
-                (float) fuelTankCapacityLiters,
+                (float) fuelCapacitySnapshot,
                 0f,
                 fuelUsedLiters.floatValue(),
                 null
@@ -921,7 +1010,7 @@ if (map != null && map >= 20 && map <= 250) {
                 "JM23 Fuel Remaining",
                 "JM23 Fuel Remaining",
                 "L",
-                (float) fuelTankCapacityLiters,
+                (float) fuelCapacitySnapshot,
                 0f,
                 fuelRemainingLiters.floatValue(),
                 null
@@ -2132,6 +2221,10 @@ static Double extractIgnitionAdvance(String[] responses) {
 
     @Override public void onDestroy() {
         worker.shutdownNow();
+        if (fuelAccReceiverRegistered) {
+            try { unregisterReceiver(fuelAccReceiver); } catch (RuntimeException ignored) {}
+        }
+        saveFuelState(true);
         if (bound) { try { unbindService(connection); } catch (Throwable ignored) {} }
         super.onDestroy();
     }
