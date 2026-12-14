@@ -13,6 +13,7 @@ import android.widget.TextView;
 import android.view.View;
 
 public class MainActivity extends Activity {
+    private static final int FUEL_LOG_PERMISSION = 107, FUEL_LOG_FOLDER = 108;
     private TextView status;
     private TextView fuelStatus;
     private Button fuelBaseline;
@@ -182,8 +183,56 @@ public class MainActivity extends Activity {
             getSharedPreferences("debug", MODE_PRIVATE).edit().clear().apply();
             getSharedPreferences("jm23_rx_test", MODE_PRIVATE).edit().clear().apply();
         });
+        findViewById(R.id.fuel_log_setup).setOnClickListener(v -> configureFuelLog());
         findViewById(R.id.back_to_menu).setOnClickListener(v -> finish());
         applyPage(getIntent().getStringExtra("jm23_page"));
+    }
+
+    private void configureFuelLog() {
+        if (Build.VERSION.SDK_INT <= 29) {
+            if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, FUEL_LOG_PERMISSION);
+                return;
+            }
+            publishFuelLogs();
+        } else {
+            Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            try { startActivityForResult(picker, FUEL_LOG_FOLDER); }
+            catch (RuntimeException e) { showLogResult(e.toString()); }
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == FUEL_LOG_PERMISSION) {
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) publishFuelLogs();
+            else showLogResult("Storage permission denied. Internal journal retained.");
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != FUEL_LOG_FOLDER || resultCode != RESULT_OK || data == null) return;
+        try {
+            FuelCsvLogger.selectFolder(this, data.getData(), data.getFlags());
+            publishFuelLogs();
+        } catch (RuntimeException e) { showLogResult(e.toString()); }
+    }
+
+    private void publishFuelLogs() {
+        new Thread(() -> {
+            String result = new FuelCsvLogger(this).publishAll();
+            runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) showLogResult(result); });
+        }, "JM23-fuel-export").start();
+    }
+
+    private void showLogResult(String text) {
+        new android.app.AlertDialog.Builder(this).setTitle("Fuel CSV")
+                .setMessage(text).setPositiveButton("OK", null).show();
     }
 
     private void applyPage(String page) {

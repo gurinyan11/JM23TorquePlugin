@@ -163,5 +163,9 @@
                 android:layout_weight="1"
                 android:text="41 L" />
         </LinearLayout>
+        <Button android:id="@+id/fuel_log_setup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="FUEL CSV STORAGE / EXPORT" />
     </LinearLayout>
 </LinearLayout>

@@ -21,11 +21,12 @@ public class BridgeService extends Service {
     private long lastRxSaveTime = 0L;
     private SharedPreferences rxPrefs;
     private SharedPreferences tripPrefs;
-    private double tripDistanceKm = 0.0;
+    private volatile double tripDistanceKm = 0.0;
     private long lastTripUpdateMs = 0L;
 
     // JM23 fuel management
     private SharedPreferences fuelPrefs;
+    private FuelCsvLogger fuelCsv;
     private double fuelOpenMinutes = 0.0;
     private double fuelFullTankOpenMinutes = 0.0;
     private double fuelOperationalFullTankOpenMinutes = 0.0;
@@ -49,11 +50,12 @@ public class BridgeService extends Service {
         @Override public void onReceive(Context context, Intent intent) {
             String action = intent == null ? null : intent.getAction();
             if ("com.fyt.boot.ACCOFF".equals(action) || "com.glsx.boot.ACCOFF".equals(action)) {
-                captureAccOffBoundary();
+                captureAccOffBoundary(action);
             } else if ("com.fyt.boot.ACCON".equals(action) || "com.glsx.boot.ACCON".equals(action)) {
                 synchronized (BridgeService.this) {
                     fuelAccOff = false;
                     lastFuelUpdateMs = 0L;
+                    fuelEvent("ACC_ON", action, "RECEIVED", Double.NaN, Double.NaN);
                 }
             }
         }
@@ -123,8 +125,11 @@ public class BridgeService extends Service {
         fuelLastAction = fuelPrefs.getString("fuel_last_action", "");
         // Fallback when a process is recreated without a stop notification.
         // Known in-motion restarts can be excluded manually.
+        fuelCsv = new FuelCsvLogger(this);
+        double restoredStop = fuelPreviousStopOpenMinutes;
         fuelPreviousStopOpenMinutes = fuelOpenMinutes;
-        saveFuelState(true);
+        saveFuelEvent("SERVICE_RESTORE", "previous_saved_stop=" + restoredStop,
+                Double.NaN, Double.NaN);
         IntentFilter accFilter = new IntentFilter();
         accFilter.addAction("com.fyt.boot.ACCOFF");
         accFilter.addAction("com.glsx.boot.ACCOFF");
@@ -137,7 +142,9 @@ public class BridgeService extends Service {
                 registerReceiver(fuelAccReceiver, accFilter);
             }
             fuelAccReceiverRegistered = true;
+            fuelEvent("ACC_RECEIVER", "registered", "OK", Double.NaN, Double.NaN);
         } catch (RuntimeException e) {
+            fuelEvent("ACC_RECEIVER", e.toString(), "FAILED", Double.NaN, Double.NaN);
             debug("Fuel ACC receiver unavailable: " + e.getClass().getSimpleName());
         }
         ecuRxCount = rxPrefs.getLong("rx_count", 0L);
@@ -150,7 +157,7 @@ public class BridgeService extends Service {
     }
 
     // Fuel mutations and persistence use the same service monitor.
-    private synchronized void saveFuelState(boolean immediate) {
+    private synchronized boolean saveFuelState(boolean immediate) {
         double used = fuelLitersPerOpenMinute > 0.0
                 ? Math.max(0.0, (fuelOpenMinutes - fuelOperationalFullTankOpenMinutes) * fuelLitersPerOpenMinute)
                 : Double.NaN;
@@ -175,27 +182,53 @@ public class BridgeService extends Service {
                 .putBoolean("calibration_interval_invalid", fuelIntervalInvalid)
                 .putString("fuel_last_action", fuelLastAction);
         if (immediate) {
-            if (!editor.commit()) debug("Fuel state commit failed");
-        } else {
-            editor.apply();
+            boolean saved = editor.commit();
+            if (!saved) debug("Fuel state commit failed");
+            return saved;
         }
+        editor.apply();
+        return true;
     }
 
-    private synchronized void captureAccOffBoundary() {
+    private synchronized void fuelEvent(String event, String detail, String result,
+                                        double liters, double intervalMinutes) {
+        if (fuelCsv == null) return;
+        fuelCsv.event(event, detail, result, fuelOpenMinutes,
+                fuelPreviousStopOpenMinutes, tripDistanceKm, fuelFullTankOpenMinutes,
+                fuelOperationalFullTankOpenMinutes, fuelFullTankCount,
+                fuelFullTankBaselineSet, fuelIntervalInvalid, liters, intervalMinutes,
+                fuelCalibrationTotalLiters, fuelCalibrationTotalOpenMinutes,
+                fuelLitersPerOpenMinute, fuelTankCapacityLiters, fuelLastAction);
+    }
+
+    private synchronized void saveFuelEvent(String event, String detail,
+                                            double liters, double intervalMinutes) {
+        boolean saved = saveFuelState(true);
+        fuelEvent(event, detail, saved ? "COMMIT_OK" : "COMMIT_FAILED", liters, intervalMinutes);
+    }
+
+    private synchronized void captureAccOffBoundary(String action) {
         long now = SystemClock.elapsedRealtime();
-        if (now - lastAccOffMs < 1000L) return;
+        if (now - lastAccOffMs < 1000L) {
+            fuelEvent("ACC_OFF", action, "DUPLICATE", Double.NaN, Double.NaN);
+            return;
+        }
         lastAccOffMs = now;
         fuelAccOff = true;
-        captureFuelStopBoundary("ACC OFF");
+        captureFuelStopBoundary("ACC OFF", action);
     }
 
-    private synchronized void captureFuelStopBoundary(String reason) {
+    private synchronized void captureFuelStopBoundary(String reason, String detail) {
         fuelPreviousStopOpenMinutes = fuelOpenMinutes;
         fuelLastEngineOpenMinutes = fuelOpenMinutes;
         fuelEngineSeen = false;
         lastFuelUpdateMs = 0L;
-        saveFuelState(true);
+        saveFuelEvent("STOP_BOUNDARY", reason + ": " + detail, Double.NaN, Double.NaN);
         debug("Fuel stop boundary (" + reason + ")=" + fuelPreviousStopOpenMinutes);
+    }
+
+    private synchronized void captureFuelStopBoundary(String reason) {
+        captureFuelStopBoundary(reason, "");
     }
 
     private synchronized void updateFuelAccumulation(Double rpm, Double injectionTime, long now) {
@@ -218,6 +251,10 @@ public class BridgeService extends Service {
         if (rpm == 0.0) {
             if (fuelEngineSeen) captureFuelStopBoundary("RPM zero");
             return;
+        }
+        if (lastFuelUpdateMs == 0L) {
+            fuelEvent("ENGINE_SAMPLE_RESUME", "rpm=" + rpm + "; injection_ms=" + injectionTime,
+                    "VALID_SAMPLE", Double.NaN, Double.NaN);
         }
         if (lastFuelUpdateMs > 0L) {
             long delta = now - lastFuelUpdateMs;
@@ -242,14 +279,14 @@ public class BridgeService extends Service {
         fuelIntervalInvalid = false;
         // Keep a previously established coefficient until recalibration completes.
         fuelLastAction = "Calibration started / reset at full tank";
-        saveFuelState(true);
+        saveFuelEvent("CALIBRATION_BASELINE", "", Double.NaN, Double.NaN);
     }
 
     private synchronized void invalidateFuelInterval() {
         if (!fuelFullTankBaselineSet || fuelFullTankCount >= 5) return;
         fuelIntervalInvalid = true;
         fuelLastAction = "Current interval excluded at next full tank";
-        saveFuelState(true);
+        saveFuelEvent("INVALIDATE_INTERVAL", "", Double.NaN, Double.NaN);
     }
 
     private synchronized void recordFuelFullTank(double liters) {
@@ -258,12 +295,15 @@ public class BridgeService extends Service {
             return;
         }
         double boundary = fuelPreviousStopOpenMinutes;
+        double intervalMinutes = boundary - (fuelFullTankCount < 5
+                ? fuelFullTankOpenMinutes : fuelOperationalFullTankOpenMinutes);
+        double priorCoefficient = fuelLitersPerOpenMinute;
         if (fuelFullTankCount < 5) {
-            double openMinutes = boundary - fuelFullTankOpenMinutes;
+            double openMinutes = intervalMinutes;
             if (fuelIntervalInvalid) {
                 if (openMinutes < 0.0) {
                     fuelLastAction = "Full tank rejected: invalid stop boundary";
-                    saveFuelState(true);
+                    saveFuelEvent("FULL_TANK_REJECTED", "invalid stop boundary", liters, intervalMinutes);
                     return;
                 }
                 fuelIntervalInvalid = false;
@@ -271,7 +311,7 @@ public class BridgeService extends Service {
             } else {
                 if (Double.isNaN(liters) || Double.isInfinite(liters) || liters <= 0.0 || openMinutes <= 0.0) {
                     fuelLastAction = "Full tank rejected: missing liters or new stop boundary";
-                    saveFuelState(true);
+                    saveFuelEvent("FULL_TANK_REJECTED", "missing liters or new stop boundary", liters, intervalMinutes);
                     return;
                 }
                 fuelCalibrationTotalOpenMinutes += openMinutes;
@@ -290,13 +330,13 @@ public class BridgeService extends Service {
             fuelLastAction = "Full tank recorded";
         }
         fuelOperationalFullTankOpenMinutes = boundary;
-        saveFuelState(true);
+        saveFuelEvent("FULL_TANK", "prior_coefficient=" + priorCoefficient, liters, intervalMinutes);
     }
 
     private synchronized void setFuelTankCapacity(double capacity) {
         if (capacity >= 39.0 && capacity <= 41.0) {
             fuelTankCapacityLiters = capacity;
-            saveFuelState(true);
+            saveFuelEvent("TANK_CAPACITY", "", Double.NaN, Double.NaN);
         }
     }
 
@@ -2224,7 +2264,7 @@ static Double extractIgnitionAdvance(String[] responses) {
         if (fuelAccReceiverRegistered) {
             try { unregisterReceiver(fuelAccReceiver); } catch (RuntimeException ignored) {}
         }
-        saveFuelState(true);
+        saveFuelEvent("SERVICE_DESTROY", "", Double.NaN, Double.NaN);
         if (bound) { try { unbindService(connection); } catch (Throwable ignored) {} }
         super.onDestroy();
     }

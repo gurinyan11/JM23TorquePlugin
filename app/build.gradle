@@ -8,8 +8,8 @@ android {
         applicationId 'jp.jb23.torqueplugin'
         minSdk 23
         targetSdk 35
-        versionCode 9
-        versionName '0.9-fuel-management'
+        versionCode 10
+        versionName '0.10-fuel-event-logging'
     }
 }
 
@@ -20,7 +20,7 @@ android {
 android {
     applicationVariants.all { variant ->
         variant.outputs.all {
-            outputFileName = "JM23TorquePlugin-${variant.buildType.name}.apk"
+            outputFileName = "JM23TorquePlugin-ver${variant.versionCode}-${variant.buildType.name}.apk"
         }
     }
 }
