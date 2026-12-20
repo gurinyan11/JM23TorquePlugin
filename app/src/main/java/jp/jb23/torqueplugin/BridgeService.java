@@ -23,6 +23,8 @@ public class BridgeService extends Service {
     private SharedPreferences tripPrefs;
     private volatile double tripDistanceKm = 0.0;
     private long lastTripUpdateMs = 0L;
+    private double stopTripKm;
+    private double tankStartKm = Double.NaN;
 
     // JM23 fuel management
     private SharedPreferences fuelPrefs;
@@ -53,6 +55,7 @@ public class BridgeService extends Service {
                 captureAccOffBoundary(action);
             } else if ("com.fyt.boot.ACCON".equals(action) || "com.glsx.boot.ACCON".equals(action)) {
                 synchronized (BridgeService.this) {
+                    lastTripUpdateMs = 0L;
                     fuelAccOff = false;
                     lastFuelUpdateMs = 0L;
                     fuelEvent("ACC_ON", action, "RECEIVED", Double.NaN, Double.NaN);
@@ -126,10 +129,26 @@ public class BridgeService extends Service {
         // Fallback when a process is recreated without a stop notification.
         // Known in-motion restarts can be excluded manually.
         fuelCsv = new FuelCsvLogger(this);
+        // The fuel snapshot also stores the ODO atomically with its tank anchor.
+        // Keep the original trip preference for v10 upgrades and the existing widget.
+        double pairedOdo = Double.longBitsToDouble(fuelPrefs.getLong("odo_km_bits", 0L));
+        if (FuelMetrics.valid(pairedOdo)) tripDistanceKm = Math.max(tripDistanceKm, pairedOdo);
+        boolean migrate = fuelFullTankBaselineSet && !fuelPrefs.contains("tank_start_km_bits");
+        if (migrate) {
+            tankStartKm = fuelCsv.recoverTankStart(fuelOperationalFullTankOpenMinutes, tripDistanceKm);
+        } else if (fuelFullTankBaselineSet) {
+            tankStartKm = Double.longBitsToDouble(fuelPrefs.getLong("tank_start_km_bits",
+                    Double.doubleToRawLongBits(Double.NaN)));
+        }
         double restoredStop = fuelPreviousStopOpenMinutes;
+        stopTripKm = tripDistanceKm;
         fuelPreviousStopOpenMinutes = fuelOpenMinutes;
         saveFuelEvent("SERVICE_RESTORE", "previous_saved_stop=" + restoredStop,
                 Double.NaN, Double.NaN);
+        if (migrate) {
+            fuelEvent("TANK_TRIP_MIGRATION", tankDetail(), FuelMetrics.valid(tankStartKm)
+                    ? "MATCHED" : "UNAVAILABLE", Double.NaN, Double.NaN);
+        }
         IntentFilter accFilter = new IntentFilter();
         accFilter.addAction("com.fyt.boot.ACCOFF");
         accFilter.addAction("com.glsx.boot.ACCOFF");
@@ -164,6 +183,8 @@ public class BridgeService extends Service {
         double remaining = Double.isNaN(used) ? Double.NaN
                 : Math.max(0.0, Math.min(fuelTankCapacityLiters, fuelTankCapacityLiters - used));
         SharedPreferences.Editor editor = fuelPrefs.edit()
+                .putLong("odo_km_bits", Double.doubleToRawLongBits(tripDistanceKm))
+                .putLong("tank_start_km_bits", Double.doubleToRawLongBits(tankStartKm))
                 .putLong("open_minutes_bits", Double.doubleToRawLongBits(fuelOpenMinutes))
                 .putLong("last_engine_open_minutes_bits", Double.doubleToRawLongBits(fuelLastEngineOpenMinutes))
                 .putLong("previous_stop_open_minutes_bits", Double.doubleToRawLongBits(fuelPreviousStopOpenMinutes))
@@ -181,6 +202,7 @@ public class BridgeService extends Service {
                 .putLong("calibration_last_liters_bits", Double.doubleToRawLongBits(fuelCalibrationLastLiters))
                 .putBoolean("calibration_interval_invalid", fuelIntervalInvalid)
                 .putString("fuel_last_action", fuelLastAction);
+        tripPrefs.edit().putLong("trip_km_bits", Double.doubleToRawLongBits(tripDistanceKm)).apply();
         if (immediate) {
             boolean saved = editor.commit();
             if (!saved) debug("Fuel state commit failed");
@@ -219,6 +241,8 @@ public class BridgeService extends Service {
     }
 
     private synchronized void captureFuelStopBoundary(String reason, String detail) {
+        stopTripKm = tripDistanceKm;
+        lastTripUpdateMs = 0L;
         fuelPreviousStopOpenMinutes = fuelOpenMinutes;
         fuelLastEngineOpenMinutes = fuelOpenMinutes;
         fuelEngineSeen = false;
@@ -229,6 +253,21 @@ public class BridgeService extends Service {
 
     private synchronized void captureFuelStopBoundary(String reason) {
         captureFuelStopBoundary(reason, "");
+    }
+
+    // Do not let an ACC event or fill split the fuel and distance updates of a sample.
+    private synchronized boolean updateFuelAndTrip(Double rpm, Double injectionTime, Double speed, long now) {
+        updateFuelAccumulation(rpm, injectionTime, now);
+        if (fuelAccOff || speed == null || !(speed >= 0 && speed <= 255)) {
+            lastTripUpdateMs = 0L;
+            return false;
+        }
+        long delta = now - lastTripUpdateMs;
+        if (lastTripUpdateMs > 0L && delta > 0L && delta <= 10000L) {
+            tripDistanceKm += speed * (delta / 3600000.0);
+        }
+        lastTripUpdateMs = now;
+        return true;
     }
 
     private synchronized void updateFuelAccumulation(Double rpm, Double injectionTime, long now) {
@@ -267,7 +306,12 @@ public class BridgeService extends Service {
         lastFuelUpdateMs = now;
     }
 
+    private String tankDetail() {
+        return FuelMetrics.valid(tankStartKm) ? "tank_start_km=" + tankStartKm : "tank_start_km=unknown";
+    }
+
     private synchronized void startFuelFullTankBaseline() {
+        tankStartKm = stopTripKm;
         double boundary = fuelPreviousStopOpenMinutes;
         fuelFullTankOpenMinutes = boundary;
         fuelOperationalFullTankOpenMinutes = boundary;
@@ -279,7 +323,7 @@ public class BridgeService extends Service {
         fuelIntervalInvalid = false;
         // Keep a previously established coefficient until recalibration completes.
         fuelLastAction = "Calibration started / reset at full tank";
-        saveFuelEvent("CALIBRATION_BASELINE", "", Double.NaN, Double.NaN);
+        saveFuelEvent("CALIBRATION_BASELINE", tankDetail(), Double.NaN, Double.NaN);
     }
 
     private synchronized void invalidateFuelInterval() {
@@ -330,7 +374,9 @@ public class BridgeService extends Service {
             fuelLastAction = "Full tank recorded";
         }
         fuelOperationalFullTankOpenMinutes = boundary;
-        saveFuelEvent("FULL_TANK", "prior_coefficient=" + priorCoefficient, liters, intervalMinutes);
+        tankStartKm = stopTripKm;
+        saveFuelEvent("FULL_TANK", "prior_coefficient=" + priorCoefficient + "; " + tankDetail(),
+                liters, intervalMinutes);
     }
 
     private synchronized void setFuelTankCapacity(double capacity) {
@@ -395,6 +441,22 @@ public class BridgeService extends Service {
         }
     }
 
+    private static void publishMetric(ITorqueService t, String name, String label,
+                                      String unit, float max, double value) throws RemoteException {
+        if (FuelMetrics.valid(value)) {
+            t.setPIDInformation(name, label, unit, max, 0f, (float) value, null);
+        }
+    }
+
+    private static void publishMetrics(ITorqueService t, FuelMetrics m) throws RemoteException {
+        publishMetric(t, "JM23 ODO", "JM23 ODO", "km", 999999f, m.odoKm);
+        publishMetric(t, "JM23 Tank Trip", "JM23 Tank Trip", "km", 9999f, m.tankKm);
+        publishMetric(t, "JM23 Fuel Consumption Rate", "JM23 Fuel Rate", "L/h", 100f, m.litersPerHour);
+        publishMetric(t, "JM23 Instant Fuel Economy", "JM23 Instant", "km/L", 100f, m.instantKmPerLiter);
+        publishMetric(t, "JM23 Average Fuel Economy", "JM23 Average", "km/L", 100f, m.averageKmPerLiter);
+        publishMetric(t, "JM23 Range", "JM23 Range", "km", 1500f, m.rangeKm);
+    }
+
     private void pollOnce() {
         long now = SystemClock.elapsedRealtime();
         ITorqueService t = torque;
@@ -454,24 +516,13 @@ Double throttle = extractThrottle(raw);
         Double injectionTime = extractInjectionTime(raw);
         Double batteryVoltage = extractBatteryVoltage(raw);
         Double speed = extractSpeed(raw);
-        updateFuelAccumulation(rpm, injectionTime, SystemClock.elapsedRealtime());
-        long tripNowMs = SystemClock.elapsedRealtime();
-        if (speed != null && speed >= 0 && speed <= 255) {
-            if (lastTripUpdateMs > 0L) {
-                long deltaMs = tripNowMs - lastTripUpdateMs;
-                if (deltaMs > 0L && deltaMs <= 10000L) {
-                    tripDistanceKm += speed * (deltaMs / 3600000.0);
-                }
-            }
-            lastTripUpdateMs = tripNowMs;
-        Intent widgetTrip = new Intent("jp.jm23.counterwidget.TRIP_UPDATE");
-        widgetTrip.setClassName(
-            "jp.jm23.counterwidget",
-            "jp.jm23.counterwidget.PluginTripReceiver");
-        widgetTrip.putExtra("trip_km", tripDistanceKm);
-        sendBroadcast(widgetTrip);
-        } else {
-            lastTripUpdateMs = 0L;
+        if (updateFuelAndTrip(rpm, injectionTime, speed, SystemClock.elapsedRealtime())) {
+            Intent widgetTrip = new Intent("jp.jm23.counterwidget.TRIP_UPDATE");
+            widgetTrip.setClassName(
+                "jp.jm23.counterwidget",
+                "jp.jm23.counterwidget.PluginTripReceiver");
+            widgetTrip.putExtra("trip_km", tripDistanceKm);
+            sendBroadcast(widgetTrip);
         }
             Double engineLoad = extractEngineLoad(raw);
             Double evapPurge = extractEvapPurge(raw);
@@ -497,6 +548,7 @@ Double throttle = extractThrottle(raw);
         Double fuelRemainingPercent;
         double fuelOpenSnapshot;
         double fuelCapacitySnapshot;
+        FuelMetrics metrics;
         synchronized (this) {
             fuelOpenSnapshot = fuelOpenMinutes;
             fuelCapacitySnapshot = fuelTankCapacityLiters;
@@ -508,6 +560,8 @@ Double throttle = extractThrottle(raw);
                     : null;
             fuelRemainingPercent = fuelRemainingLiters != null
                     ? fuelRemainingLiters / fuelCapacitySnapshot * 100.0 : null;
+            metrics = new FuelMetrics(tripDistanceKm, tankStartKm, speed, injectorRate,
+                    fuelLitersPerOpenMinute, fuelUsedLiters, fuelRemainingLiters);
         }
 
         Double injector = (rpm != null && injectionTime != null && speed != null && speed > 5)
@@ -521,10 +575,7 @@ Double throttle = extractThrottle(raw);
                             .putLong("rx_count", ecuRxCount)
                             .putLong("last_rx_time", lastEcuRxTime)
                             .apply();
-            tripPrefs.edit()
-                    .putLong("trip_km_bits", Double.doubleToRawLongBits(tripDistanceKm))
-                    .apply();
-                saveFuelState(false);
+                    saveFuelState(false);
                     debug("ECU-RX count=" + ecuRxCount
                             + " last=" + lastEcuRxTime);
                     lastRxSaveTime = lastEcuRxTime;
@@ -1019,7 +1070,7 @@ if (map != null && map >= 20 && map <= 250) {
             "km",
             9999f,
             0f,
-            (float) tripDistanceKm,
+            (float) metrics.odoKm,
             null
         );
 
@@ -1082,6 +1133,7 @@ if (map != null && map >= 20 && map <= 250) {
         }
 
 
+        publishMetrics(t, metrics);
     } catch (Throwable e) {
             debug("Torque API exception: " + e.getClass().getName() + ": " + String.valueOf(e.getMessage()));
             updateNotification("Torque API: " + e.getClass().getSimpleName());

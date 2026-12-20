@@ -8,8 +8,8 @@ android {
         applicationId 'jp.jb23.torqueplugin'
         minSdk 23
         targetSdk 35
-        versionCode 10
-        versionName '0.10-fuel-event-logging'
+        versionCode 11
+        versionName '0.11-tank-trip-economy'
     }
 }
 

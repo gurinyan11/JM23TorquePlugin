@@ -44,6 +44,17 @@ final class FuelCsvLogger {
 
     private File journalDir() { return new File(context.getFilesDir(), DIRECTORY); }
 
+    double recoverTankStart(double tankOpen, double odo) {
+        synchronized (LOCK) {
+            try {
+                return TankJournal.findTankStart(journalDir(), tankOpen, odo);
+            } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "Cannot recover tank distance", e);
+                return Double.NaN;
+            }
+        }
+    }
+
     static void selectFolder(Context context, Uri folder, int flags) {
         if (folder == null || !"com.android.externalstorage.documents".equals(folder.getAuthority())
                 || !DocumentsContract.isTreeUri(folder)
