@@ -552,8 +552,11 @@ Double throttle = extractThrottle(raw);
         synchronized (this) {
             fuelOpenSnapshot = fuelOpenMinutes;
             fuelCapacitySnapshot = fuelTankCapacityLiters;
-            fuelUsedLiters = fuelLitersPerOpenMinute > 0.0
-                    ? Math.max(0.0, (fuelOpenMinutes - fuelOperationalFullTankOpenMinutes) * fuelLitersPerOpenMinute)
+            double pidCoefficient = FuelMetrics.pidCoefficient(fuelLitersPerOpenMinute,
+                    fuelFullTankBaselineSet, fuelFullTankCount,
+                    fuelCalibrationTotalLiters, fuelCalibrationTotalOpenMinutes);
+            fuelUsedLiters = pidCoefficient > 0.0
+                    ? Math.max(0.0, (fuelOpenSnapshot - fuelOperationalFullTankOpenMinutes) * pidCoefficient)
                     : null;
             fuelRemainingLiters = fuelUsedLiters != null
                     ? Math.max(0.0, Math.min(fuelCapacitySnapshot, fuelCapacitySnapshot - fuelUsedLiters))
@@ -561,7 +564,7 @@ Double throttle = extractThrottle(raw);
             fuelRemainingPercent = fuelRemainingLiters != null
                     ? fuelRemainingLiters / fuelCapacitySnapshot * 100.0 : null;
             metrics = new FuelMetrics(tripDistanceKm, tankStartKm, speed, injectorRate,
-                    fuelLitersPerOpenMinute, fuelUsedLiters, fuelRemainingLiters);
+                    pidCoefficient, fuelUsedLiters, fuelRemainingLiters);
         }
 
         Double injector = (rpm != null && injectionTime != null && speed != null && speed > 5)
